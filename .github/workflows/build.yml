@@ -1,0 +1,588 @@
+name: Build Artifacts
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Build Windows 7 x64
+    runs-on: windows-2025
+
+    env:
+      PYTHONHOME: ''
+      PYTHONPATH: ''
+      PYTHON_ROOT: 'C:\hostedtoolcache\windows\Python\3.14.10\x64'
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Download PythonVista 3.14.10
+        shell: pwsh
+        run: |
+          $url = "https://github.com/adang1345/PythonVista/releases/download/v3.14.10/python-3.14.10-amd64-full.exe"
+          Invoke-WebRequest $url -OutFile python-installer.exe
+
+      - name: Remove existing Python 3.14 registry entries
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+
+          $keys = @(
+            'HKLM\SOFTWARE\Python\PythonCore\3.14',
+            'HKCU\SOFTWARE\Python\PythonCore\3.14'
+          )
+
+          foreach ($key in $keys) {
+            foreach ($view in @("32", "64")) {
+              Write-Host "Checking $key (${view}-bit view)"
+
+              & reg.exe query $key /reg:$view 2>$null
+              $queryExitCode = $LASTEXITCODE
+
+              if ($queryExitCode -eq 0) {
+                Write-Host "Removing $key (${view}-bit view)"
+
+                & reg.exe delete $key /f /reg:$view
+                $deleteExitCode = $LASTEXITCODE
+
+                if ($deleteExitCode -ne 0) {
+                  throw "Failed to remove $key (${view}-bit view)"
+                }
+
+                Write-Host "Successfully removed $key (${view}-bit view)"
+              } else {
+                Write-Host "Not found: $key (${view}-bit view)"
+              }
+            }
+          }
+
+          Write-Host "Registry cleanup completed."
+          exit 0
+
+      - name: Install PythonVista
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+
+          $installer = '.\python-installer.exe'
+          $log = "$env:RUNNER_TEMP\pythonvista-install.log"
+
+          $args = @(
+            "/quiet"
+            "/log `"$log`""
+            "InstallAllUsers=1"
+            "TargetDir=`"$env:PYTHON_ROOT`""
+            "PrependPath=0"
+            "Include_lib=1"
+            "Include_exe=1"
+            "Include_dev=1"
+            "Include_pip=1"
+            "Include_test=0"
+          )
+
+          Write-Host "Installing PythonVista to: $env:PYTHON_ROOT"
+
+          $process = Start-Process `
+            -FilePath $installer `
+            -ArgumentList ($args -join " ") `
+            -Wait `
+            -PassThru `
+            -NoNewWindow
+
+          if ($process.ExitCode -ne 0) {
+            throw "PythonVista installer failed with exit code $($process.ExitCode)"
+          }
+
+          Write-Host "=== Installation directory ==="
+          Get-ChildItem $env:PYTHON_ROOT -Force
+
+          Write-Host "=== Standard library ==="
+          if (!(Test-Path "$env:PYTHON_ROOT\Lib\os.py")) {
+            throw "PythonVista standard library was not installed"
+          }
+
+          Write-Host "PythonVista installation succeeded."
+          & "$env:PYTHON_ROOT\python.exe" --version
+
+      - name: Upload PythonVista installer logs
+        if: always()
+        uses: actions/upload-artifact@v6
+        with:
+          name: pythonvista-install-logs
+          path: ${{ runner.temp }}\pythonvista-install*.log
+          if-no-files-found: warn
+          retention-days: 3
+
+      - name: Verify Python
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+
+          $python = "$env:PYTHON_ROOT\python.exe"
+          $stdlib = "$env:PYTHON_ROOT\Lib\os.py"
+
+          Write-Host "Python path: $python"
+          Write-Host "Standard library: $stdlib"
+
+          if (!(Test-Path $python)) {
+            throw "Python executable not found: $python"
+          }
+
+          if (!(Test-Path $stdlib)) {
+            throw "Python standard library not found: $stdlib"
+          }
+
+          & $python --version
+
+          & $python -c "import sys, os; print(sys.executable); print(sys.prefix); print(os.__file__)"
+
+      - name: Install build requirements
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+
+          $python = "$env:PYTHON_ROOT\python.exe"
+
+          & $python devscripts/install_deps.py --include-group pyinstaller
+          if ($LASTEXITCODE -ne 0) {
+            throw "Build requirements installation failed"
+          }
+
+      - name: Pin compatibility versions
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+
+          $python = "$env:PYTHON_ROOT\python.exe"
+
+          & $python -m pip install --force-reinstall --no-deps pyinstaller==6.22.3
+          if ($LASTEXITCODE -ne 0) {
+            throw "PyInstaller installation failed"
+          }
+
+          & $python -m pip install --force-reinstall curl-cffi==0.17.0
+          if ($LASTEXITCODE -ne 0) {
+            throw "curl-cffi installation failed"
+          }
+
+          & $python -m pip show pyinstaller
+          if ($LASTEXITCODE -ne 0) {
+            throw "PyInstaller verification failed"
+          }
+
+          & $python -m pip show curl-cffi
+          if ($LASTEXITCODE -ne 0) {
+            throw "curl-cffi verification failed"
+          }
+
+      - name: Verify PyInstaller
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+
+          $python = "$env:PYTHON_ROOT\python.exe"
+
+          & $python -c "import sys, PyInstaller; print('Python:', sys.executable); print('PyInstaller:', PyInstaller.__version__); print('Location:', PyInstaller.__file__)"
+          if ($LASTEXITCODE -ne 0) {
+            throw "PyInstaller import failed"
+          }
+
+          & $python -c "from PyInstaller.utils.win32 import winmanifest; print('PyInstaller Windows modules OK')"
+          if ($LASTEXITCODE -ne 0) {
+            throw "PyInstaller Windows modules verification failed"
+          }
+
+      - name: Check Windows API imports
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+
+          $python = "$env:PYTHON_ROOT\python.exe"
+          $script = Join-Path $env:RUNNER_TEMP "check_imports.py"
+
+          @'
+          import os
+          import sys
+          import pefile
+
+          root = sys.argv[1]
+          found = False
+
+          print("Scanning:", root)
+
+          directories = (
+              (
+                  "NORMAL IMPORT",
+                  "DIRECTORY_ENTRY_IMPORT",
+              ),
+              (
+                  "DELAY IMPORT",
+                  "DIRECTORY_ENTRY_DELAY_IMPORT",
+              ),
+          )
+
+          for current, _, files in os.walk(root):
+              for filename in files:
+                  if not filename.lower().endswith((".dll", ".exe")):
+                      continue
+
+                  path = os.path.join(current, filename)
+
+                  try:
+                      pe = pefile.PE(path, fast_load=True)
+                      pe.parse_data_directories(
+                          directories=[
+                              pefile.DIRECTORY_ENTRY[
+                                  "IMAGE_DIRECTORY_ENTRY_IMPORT"
+                              ],
+                              pefile.DIRECTORY_ENTRY[
+                                  "IMAGE_DIRECTORY_ENTRY_DELAY_IMPORT"
+                              ],
+                          ]
+                      )
+
+                      for label, directory in directories:
+                          for entry in getattr(pe, directory, []):
+                              dll = entry.dll.decode(
+                                  "utf-8", errors="replace"
+                              )
+
+                              for imp in entry.imports:
+                                  if imp.name and b"Pss" in imp.name:
+                                      name = imp.name.decode(
+                                          "ascii", errors="replace"
+                                      )
+                                      print(
+                                          label + ":",
+                                          path,
+                                          "->",
+                                          dll,
+                                          "!",
+                                          name
+                                      )
+                                      found = True
+
+                  except Exception:
+                      pass
+
+          if not found:
+              print("No Pss-related imports found in Python directory.")
+          '@ | Set-Content -Path $script -Encoding ascii
+
+          & $python $script $env:PYTHON_ROOT
+
+          if ($LASTEXITCODE -ne 0) {
+            throw "Windows API import scan failed"
+          }
+
+      - name: Prepare
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+
+          $python = "$env:PYTHON_ROOT\python.exe"
+
+          & $python devscripts/make_lazy_extractors.py
+          if ($LASTEXITCODE -ne 0) {
+            throw "Preparing lazy extractors failed"
+          }
+
+      - name: Build executable
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+
+          $python = "$env:PYTHON_ROOT\python.exe"
+
+          & $python -m bundle.pyinstaller
+          if ($LASTEXITCODE -ne 0) {
+            throw "PyInstaller build failed"
+          }
+
+          if (!(Test-Path "dist/yt-dlp.exe")) {
+            throw "yt-dlp.exe was not generated"
+          }
+
+          Rename-Item `
+            "dist/yt-dlp.exe" `
+            "yt-dlp_win7.exe"
+
+          if (!(Test-Path "dist/yt-dlp_win7.exe")) {
+            throw "yt-dlp_win7.exe was not generated"
+          }
+
+      - name: Check Windows API imports after build
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+
+          $python = "$env:PYTHON_ROOT\python.exe"
+          $script = Join-Path $env:RUNNER_TEMP "check_build_imports.py"
+          $executable = Join-Path $PWD "dist\yt-dlp_win7.exe"
+
+          @'
+          import importlib.util
+          import os
+          import sys
+          from pathlib import Path
+
+          import pefile
+
+          python_root = Path(sys.argv[1])
+          executable = Path(sys.argv[2])
+
+          python_dll = python_root / "python314.dll"
+
+          spec = importlib.util.find_spec("PyInstaller")
+          if not spec or not spec.origin:
+              raise RuntimeError("PyInstaller package location not found")
+
+          pyinstaller_dir = Path(spec.origin).parent
+          bootloader_dir = pyinstaller_dir / "bootloader"
+
+          targets = [
+              ("python314.dll", python_dll),
+              ("yt-dlp_win7.exe", executable),
+          ]
+
+          print("=== PyInstaller location ===")
+          print(pyinstaller_dir)
+
+          print("=== Bootloader search directory ===")
+          print(bootloader_dir)
+
+          if bootloader_dir.is_dir():
+              bootloaders = sorted(
+                  bootloader_dir.rglob("run.exe")
+              )
+              for index, path in enumerate(bootloaders, 1):
+                  targets.append((f"bootloader run.exe #{index}", path))
+          else:
+              bootloaders = []
+
+          if not bootloaders:
+              print("WARNING: PyInstaller run.exe not found")
+
+          print()
+          print("=== PE import scan ===")
+
+          found = False
+
+          for label, path in targets:
+              print()
+              print(f"--- {label} ---")
+              print("Path:", path)
+
+              if not path.is_file():
+                  print("ERROR: File not found")
+                  continue
+
+              try:
+                  pe = pefile.PE(str(path), fast_load=True)
+                  pe.parse_data_directories(
+                      directories=[
+                          pefile.DIRECTORY_ENTRY[
+                              "IMAGE_DIRECTORY_ENTRY_IMPORT"
+                          ],
+                          pefile.DIRECTORY_ENTRY[
+                              "IMAGE_DIRECTORY_ENTRY_DELAY_IMPORT"
+                          ],
+                      ]
+                  )
+
+                  for label_import, directory in (
+                      ("NORMAL IMPORT", "DIRECTORY_ENTRY_IMPORT"),
+                      ("DELAY IMPORT", "DIRECTORY_ENTRY_DELAY_IMPORT"),
+                  ):
+                      entries = getattr(pe, directory, [])
+
+                      for entry in entries:
+                          dll = entry.dll.decode(
+                              "utf-8", errors="replace"
+                          )
+
+                          for imp in entry.imports:
+                              if imp.name and b"Pss" in imp.name:
+                                  name = imp.name.decode(
+                                      "ascii", errors="replace"
+                                  )
+                                  print(
+                                      label_import,
+                                      "->",
+                                      dll,
+                                      "!",
+                                      name
+                                  )
+                                  found = True
+
+                  print("PE scan completed.")
+
+              except Exception as e:
+                  print(
+                      "ERROR: PE scan failed:",
+                      type(e).__name__,
+                      str(e)
+                  )
+
+          print()
+          if not found:
+              print("No Pss-related imports found in these files.")
+          '@ | Set-Content -Path $script -Encoding ascii
+
+          & $python $script $env:PYTHON_ROOT $executable
+
+          if ($LASTEXITCODE -ne 0) {
+            throw "Post-build Windows API import scan failed"
+          }
+
+      - name: Extract and check bundled Python DLL
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+
+          $python = "$env:PYTHON_ROOT\python.exe"
+          $script = Join-Path $env:RUNNER_TEMP "check_bundled_python_dll.py"
+          $executable = Join-Path $PWD "dist\yt-dlp_win7.exe"
+          $extractedDll = Join-Path $env:RUNNER_TEMP "python314-from-exe.dll"
+
+          @'
+          import hashlib
+          import sys
+          from pathlib import Path
+
+          import pefile
+          from PyInstaller.archive.readers import CArchiveReader
+
+          python_root = Path(sys.argv[1])
+          executable = Path(sys.argv[2])
+          extracted_dll = Path(sys.argv[3])
+
+          source_dll = python_root / "python314.dll"
+
+          print("=== Source Python DLL ===")
+          print(source_dll)
+
+          if not source_dll.is_file():
+              raise FileNotFoundError(source_dll)
+
+          print()
+          print("=== Open PyInstaller onefile archive ===")
+          print(executable)
+
+          archive = CArchiveReader(str(executable))
+
+          matches = [
+              name for name in archive.toc
+              if Path(name).name.lower() == "python314.dll"
+          ]
+
+          print("Matching archive entries:", matches)
+
+          if len(matches) != 1:
+              raise RuntimeError(
+                  "Expected exactly one python314.dll entry, "
+                  f"found {len(matches)}"
+              )
+
+          entry_name = matches[0]
+          data = archive.extract(entry_name)
+
+          extracted_dll.write_bytes(data)
+
+          print()
+          print("=== Extracted DLL ===")
+          print("Archive entry:", entry_name)
+          print("Output path:", extracted_dll)
+          print("Extracted size:", len(data))
+
+          def sha256(path):
+              digest = hashlib.sha256()
+              with path.open("rb") as f:
+                  for chunk in iter(
+                      lambda: f.read(1024 * 1024), b""
+                  ):
+                      digest.update(chunk)
+              return digest.hexdigest()
+
+          source_hash = sha256(source_dll)
+          extracted_hash = sha256(extracted_dll)
+
+          print()
+          print("=== SHA256 comparison ===")
+          print("Source:   ", source_hash)
+          print("Extracted:", extracted_hash)
+
+          if source_hash == extracted_hash:
+              print("RESULT: IDENTICAL")
+          else:
+              print("RESULT: DIFFERENT")
+
+          print()
+          print("=== Extracted DLL PE import scan ===")
+
+          pe = pefile.PE(str(extracted_dll), fast_load=True)
+          pe.parse_data_directories(
+              directories=[
+                  pefile.DIRECTORY_ENTRY[
+                      "IMAGE_DIRECTORY_ENTRY_IMPORT"
+                  ],
+                  pefile.DIRECTORY_ENTRY[
+                      "IMAGE_DIRECTORY_ENTRY_DELAY_IMPORT"
+                  ],
+              ]
+          )
+
+          found = False
+
+          for label, directory in (
+              ("NORMAL IMPORT", "DIRECTORY_ENTRY_IMPORT"),
+              ("DELAY IMPORT", "DIRECTORY_ENTRY_DELAY_IMPORT"),
+          ):
+              for entry in getattr(pe, directory, []):
+                  dll = entry.dll.decode(
+                      "utf-8", errors="replace"
+                  )
+
+                  for imp in entry.imports:
+                      if imp.name and b"Pss" in imp.name:
+                          name = imp.name.decode(
+                              "ascii", errors="replace"
+                          )
+                          print(
+                              label,
+                              "->",
+                              dll,
+                              "!",
+                              name
+                          )
+                          found = True
+
+          if not found:
+              print("No Pss-related imports found.")
+
+          print()
+          print("Extracted DLL inspection completed.")
+          '@ | Set-Content -Path $script -Encoding ascii
+
+          & $python $script $env:PYTHON_ROOT $executable $extractedDll
+
+          if ($LASTEXITCODE -ne 0) {
+            throw "Bundled Python DLL inspection failed"
+          }
+
+      - name: Verify executable
+        shell: pwsh
+        run: |
+          .\dist\yt-dlp_win7.exe --version
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: yt-dlp_win7_x64
+          path: dist/yt-dlp_win7.exe
+          if-no-files-found: error
+          retention-days: 30
