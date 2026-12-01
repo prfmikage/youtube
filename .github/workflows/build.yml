@@ -1,0 +1,83 @@
+name: Build Artifacts
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Build Windows7 SP1 x64
+    # Specify the Windows 7 SP1 virtual machine that was registered beforehand using `--labels win7-sp1`
+    runs-on: [self-hosted, windows, x64, win7-sp1]
+
+    steps:
+      - name: Verify Windows 7 SP1 environment
+        shell: pwsh
+        run: |
+          $os = Get-WmiObject Win32_OperatingSystem
+          Write-Host "Detected OS: $($os.Caption) (Version: $($os.Version))"
+          if ($os.Version -notlike "6.1.7601*") {
+            Write-Error "This build is exclusively for Windows 7 SP1 (6.1.7601). It is being terminated because it was executed using an incorrect runner."
+            exit 1
+          }
+
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Setup PythonVista 3.14.10
+        shell: pwsh
+        run: |
+          $installDir = "C:\Python314"
+          $pythonExe = "$installDir\python.exe"
+
+          if (-not (Test-Path $pythonExe)) {
+            Write-Host "Downloading PythonVista 3.14.10..."
+            $url = "https://github.com/adang1345/PythonVista/releases/download/v3.14.10/python-3.14.10-amd64-full.exe"
+            $installer = "$env:TEMP\python-3.14.10-amd64-full.exe"
+            [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
+            Invoke-WebRequest -Uri $url -OutFile $installer
+
+            Write-Host "Installing PythonVista 3.14.10 silently..."
+            Start-Process -FilePath $installer -ArgumentList "/quiet", "InstallAllUsers=1", "PrependPath=1", "TargetDir=$installDir" -Wait
+          } else {
+            Write-Host "PythonVista 3.14.10 is already installed at $installDir. Skipping installation."
+          }
+
+          # Add Python and Scripts to the PATH for the current job
+          echo "$installDir" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+          echo "$installDir\Scripts" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+
+      - name: Verify Python version
+        shell: pwsh
+        run: |
+          python --version
+          python -m pip --version
+
+      - name: Install dependencies and PyInstaller 6.22.3
+        shell: pwsh
+        run: |
+          python -m pip install --upgrade pip
+          # Install dependency packages and the PyInstaller group using the official yt-dlp script.
+          python devscripts/install_deps.py --include-group pyinstaller
+          # Pin PyInstaller to a specific version
+          python -m pip install "pyinstaller==6.22.3"
+
+      - name: Build yt-dlp_win7.exe
+        shell: pwsh
+        run: |
+          python devscripts/make_lazy_extractors.py
+          python -m bundle.pyinstaller
+          Move-Item -Path "dist\yt-dlp.exe" -Destination "dist\yt-dlp_win7.exe" -Force
+
+      - name: Verify built executable
+        shell: pwsh
+        run: |
+          .\dist\yt-dlp_win7.exe --version
+
+      - name: Upload build artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: yt-dlp_win7_x64
+          path: dist/yt-dlp_win7.exe
